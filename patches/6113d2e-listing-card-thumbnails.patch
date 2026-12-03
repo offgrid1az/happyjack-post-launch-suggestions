@@ -1,0 +1,239 @@
+From 6113d2eb48bb6fdc04dfe62edbd009081f6ea403 Mon Sep 17 00:00:00 2001
+From: Hermes bot 1 <bot1@happyjackrealestate.com>
+Date: Thu, 3 Dec 2026 07:33:30 -0700
+Subject: [PATCH] Listings: 600x400 card thumbnails, and a lastmod on listing
+ pages
+
+Cards on /listings pointed at the full MLS photograph, 1.2-1.5 MB in the
+worst cases, so six cards above the fold cost well over a megabyte on a
+phone. make_listing_thumbs.py now writes one 600x400 WebP per listing
+(23 files, 1.35 MB in all, ~60 KB each) from the same first photo the card
+already showed; the card uses it when present and falls back to the MLS
+hotlink when it is not. Detail pages keep the full-size MLS photographs.
+
+make_listing_thumbs.py records which photo each thumbnail came from, in
+data/listing-thumb-sources.json, and only rebuilds a thumbnail when that
+photo changes. Run it after mls_fetch_listings.py and before pages.py.
+
+build_meta.py stamps listing pages and the /listings hub with the MLS
+fetch date, so a price that changed since the last build has a lastmod.
+---
+ build_meta.py          |  10 ++++
+ content_listings.py    |  23 +++++++-
+ make_listing_thumbs.py | 128 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 159 insertions(+), 2 deletions(-)
+ create mode 100644 make_listing_thumbs.py
+
+diff --git a/build_meta.py b/build_meta.py
+index b0a7d493..f6357e19 100644
+--- a/build_meta.py
++++ b/build_meta.py
+@@ -131,6 +131,16 @@ for route, _priority, _frequency in ALL_URLS:
+     if (route or "/") in PAGE_MODIFIED_DATES:
+         previous_dates[BASE + route] = PAGE_MODIFIED_DATES[route or "/"]
+ 
++# Listing pages change when the MLS feed is re-read, not when the template is
++# edited: prices and status are what move. Use the fetch date so Google revisits
++# a page whose price changed after the last build.
++if CL.FETCHED:
++    if "/listings" in {u for u, _p, _f in ALL_URLS}:
++        previous_dates.setdefault(BASE + "/listings", CL.FETCHED)
++    for _u, _p, _f in ALL_URLS:
++        if _u.startswith("/listing/"):
++            previous_dates.setdefault(BASE + _u, CL.FETCHED)
++
+ entries = "\n".join(
+     f"""  <url>
+     <loc>{BASE}{u}</loc>
+diff --git a/content_listings.py b/content_listings.py
+index 13ae4525..5cf79a0f 100644
+--- a/content_listings.py
++++ b/content_listings.py
+@@ -22,7 +22,10 @@ COMPLIANCE
+     * Only listings where Jackie is the listing agent are published here.
+     * Every page names the MLS number, the listing brokerage and the date the
+       record was last verified, and hotlinks the MLS-hosted photographs rather
+-      than copying them into the repo.
++      than copying them into the repo. The one exception is the 600x400 card
++      thumbnail on the hub, which is a downscaled copy of Jackie's own listing
++      photo (assets/listings/thumbs/, written by make_listing_thumbs.py) so a
++      phone does not download half a megabyte per card.
+     * The pages are generated, not edited: fixing a page means fixing the feed.
+ """
+ 
+@@ -32,6 +35,7 @@ import os
+ import re
+ 
+ DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "listings.json")
++ROOT = os.path.dirname(os.path.abspath(__file__))
+ 
+ # --------------------------------------------------------------- curated copy
+ #
+@@ -570,6 +574,21 @@ def body_for(rec):
+     return apply_links(main, rec["path"])
+ 
+ 
++def _card_image(rec):
++    """Local 600x400 thumbnail when it exists, else the full MLS photo.
++
++    make_listing_thumbs.py writes the thumbnail; if it has not run yet (fresh
++    clone, new listing) the card still works, it is just heavy.
++    """
++    if rec.get("photos"):
++        local = os.path.join(ROOT, "assets", "listings", "thumbs",
++                             f"{rec['slug']}.webp")
++        if os.path.exists(local):
++            return f"/assets/listings/thumbs/{rec['slug']}.webp"
++        return rec["photos"][0]
++    return "/assets/og-default.png"
++
++
+ def _card(rec):
+     badge = ('<span class="listing-status is-pending">Pending</span>'
+              if rec["is_pending"] else "")
+@@ -582,7 +601,7 @@ def _card(rec):
+                 f"{rec['sqft_fmt']} sq ft &middot; {rec['acres_fmt']} acres")
+     return f"""      <li>
+         <a class="listing-card" href="{rec['path']}">
+-          <img src="{html.escape(rec['photos'][0]) if rec['photos'] else '/assets/og-default.png'}"
++          <img src="{html.escape(_card_image(rec))}"
+                alt="{html.escape(rec['address'])} in Happy Jack, Arizona" loading="lazy" decoding="async"
+                width="600" height="400">
+           <div class="listing-card-body">
+diff --git a/make_listing_thumbs.py b/make_listing_thumbs.py
+new file mode 100644
+index 00000000..e09f0bbd
+--- /dev/null
++++ b/make_listing_thumbs.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++"""Make the 600x400 card thumbnails the /listings hub displays.
++
++WHY
++    The hub used to point every card at the full MLS photograph, which is
++    about 1622x1080 and 400-500 KB. Six cards above the fold meant well over
++    a megabyte before a buyer saw a price, which is slow on a Happy Jack
++    cell connection. This writes one 600x400 WebP per listing instead, and
++    content_listings._card points the card at it. The detail page keeps the
++    full-size MLS hotlink.
++
++WHAT IT COPIES
++    Only the first photograph of listings where Jackie is the listing agent,
++    and only a downscaled preview — the same image the card showed before,
++    just smaller. Nothing from another agent's listing is stored.
++
++RUN
++    python3 make_listing_thumbs.py            # only what is missing or stale
++    python3 make_listing_thumbs.py --force    # regenerate everything
++
++    Run it after mls_fetch_listings.py, before build.py. It is safe to run
++    twice: a thumbnail is rebuilt only when the source record changed.
++"""
++
++import io
++import json
++import os
++import sys
++import time
++import urllib.request
++
++from PIL import Image
++
++ROOT = os.path.dirname(os.path.abspath(__file__))
++DATA_PATH = os.path.join(ROOT, "data", "listings.json")
++OUT_DIR = os.path.join(ROOT, "assets", "listings", "thumbs")
++# Which MLS photo each thumbnail was cut from, kept out of the served tree.
++STAMP_PATH = os.path.join(ROOT, "data", "listing-thumb-sources.json")
++SIZE = (600, 400)
++UA = "HappyJackSiteThumbs/1.0 (+https://happyjackrealestate.com)"
++
++
++def thumb_path(slug):
++    return os.path.join(OUT_DIR, f"{slug}.webp")
++
++
++def fetch(url):
++    req = urllib.request.Request(url, headers={"User-Agent": UA})
++    with urllib.request.urlopen(req, timeout=45) as resp:
++        if resp.status != 200:
++            raise RuntimeError(f"HTTP {resp.status}")
++        return resp.read()
++
++
++def make_thumb(raw):
++    """Centre-crop to 3:2, then resize to 600x400, then WebP."""
++    im = Image.open(io.BytesIO(raw))
++    im = im.convert("RGB")
++    target_ratio = SIZE[0] / SIZE[1]
++    w, h = im.size
++    ratio = w / h
++    if ratio > target_ratio:  # too wide - trim sides
++        new_w = int(round(h * target_ratio))
++        left = (w - new_w) // 2
++        im = im.crop((left, 0, left + new_w, h))
++    elif ratio < target_ratio:  # too tall - trim top and bottom
++        new_h = int(round(w / target_ratio))
++        top = (h - new_h) // 2
++        im = im.crop((0, top, w, top + new_h))
++    im = im.resize(SIZE, Image.Resampling.LANCZOS)
++    buf = io.BytesIO()
++    im.save(buf, "WEBP", quality=75, method=6)
++    return buf.getvalue()
++
++
++def main():
++    force = "--force" in sys.argv[1:]
++    with open(DATA_PATH, encoding="utf-8") as f:
++        payload = json.load(f)
++    listings = payload.get("listings", [])
++    os.makedirs(OUT_DIR, exist_ok=True)
++
++    stamps = {}
++    if os.path.exists(STAMP_PATH):
++        with open(STAMP_PATH, encoding="utf-8") as f:
++            stamps = json.load(f)
++    made = skipped = failed = 0
++    total_bytes = 0
++    for rec in listings:
++        photos = [p for p in rec.get("photos", [])
++                  if p.startswith("https://cdn.photos.sparkplatform.com/")]
++        if not photos:
++            continue
++        # Same slug the page URL uses, so content_listings finds the file.
++        from content_listings import _slug
++        slug = rec.get("slug") or _slug(rec["address"])
++        dest = thumb_path(slug)
++        source_key = photos[0]
++        if not force and os.path.exists(dest) and stamps.get(slug) == source_key:
++            skipped += 1
++            total_bytes += os.path.getsize(dest)
++            continue
++        try:
++            raw = fetch(source_key)
++            out = make_thumb(raw)
++        except Exception as exc:  # network hiccup: keep the old card image
++            failed += 1
++            print(f"  ! {rec['address']}: {exc}")
++            continue
++        with open(dest, "wb") as f:
++            f.write(out)
++        stamps[slug] = source_key
++        made += 1
++        total_bytes += len(out)
++        print(f"  {rec['address']}: {len(raw) // 1024} KB -> {len(out) // 1024} KB")
++
++    with open(STAMP_PATH, "w", encoding="utf-8") as f:
++        json.dump(stamps, f, indent=1, sort_keys=True)
++        f.write("\n")
++
++    print(f"thumbs: {made} made, {skipped} up to date, {failed} failed "
++          f"({total_bytes / 1024 / 1024:.2f} MB total, "
++          f"avg {total_bytes / max(1, made + skipped) / 1024:.0f} KB)")
++    return 0 if failed == 0 else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+-- 
+2.56.0
+
